@@ -1,6 +1,25 @@
-# Meme Influencer API
+# Admeme Backend — FastAPI
 
-밈 기반 광고 영상 자동 생성 플랫폼 백엔드 API
+> 밈 기반 광고 영상 자동 생성 플랫폼(**Admeme**) 의 백엔드 API 서버.
+> SK Networks Family AI Camp 19기 Final 4팀 · 팀 프로젝트
+
+---
+
+## 📋 레포지토리 안내
+
+이 레포는 팀 프로젝트의 **포트폴리오용 개인 사본**입니다.
+- 원본은 팀 Organization([SKN19-Final-4team](https://github.com/SKN19-Final-4team))에 비공개로 보관되어 있습니다
+- 프로젝트 전체 소개와 시스템 아키텍처는 **[`admeme` 메인 레포](https://github.com/jongminkim-KR1/admeme)** 를 참고해주세요
+- 본인(김종민)의 주된 기여 영역은 **AI 파이프라인**이며, Backend는 팀원 주도로 개발되었습니다. 단 AI ↔ Backend 연동(`ai_pipeline_direct.py`, 비동기 태스크 전환, 상태 가드) 일부는 본인이 담당했습니다
+
+## 🔗 관련 레포
+- [admeme](https://github.com/jongminkim-KR1/admeme) — 전체 시스템 monorepo (권장 시작점)
+- [admeme-ai](https://github.com/jongminkim-KR1/admeme-ai) — AI 파이프라인 상세 ⭐
+- [admeme-frontend](https://github.com/jongminkim-KR1/admeme-frontend) — Next.js 프론트엔드
+
+---
+
+
 
 ## 버전 정보
 - **마이그레이션 버전**: dc27a30675c3
