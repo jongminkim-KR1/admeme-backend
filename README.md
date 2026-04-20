@@ -10,12 +10,110 @@
 이 레포는 팀 프로젝트의 **포트폴리오용 개인 사본**입니다.
 - 원본은 팀 Organization([SKN19-Final-4team](https://github.com/SKN19-Final-4team))에 비공개로 보관되어 있습니다
 - 프로젝트 전체 소개와 시스템 아키텍처는 **[`admeme` 메인 레포](https://github.com/jongminkim-KR1/admeme)** 를 참고해주세요
-- 본인(김종민)의 주된 기여 영역은 **AI 파이프라인**이며, Backend는 팀원 주도로 개발되었습니다. 단 AI ↔ Backend 연동(`ai_pipeline_direct.py`, 비동기 태스크 전환, 상태 가드) 일부는 본인이 담당했습니다
+- 본인(김종민)은 AI 파이프라인과 함께 Backend의 **AI 연동 · 비동기 처리 · 상태 관리 · 스키마 설계** 영역에 깊이 관여했습니다 ([기여 섹션](#-본인-기여-영역-김종민) 참조)
 
 ## 🔗 관련 레포
 - [admeme](https://github.com/jongminkim-KR1/admeme) — 전체 시스템 monorepo (권장 시작점)
 - [admeme-ai](https://github.com/jongminkim-KR1/admeme-ai) — AI 파이프라인 상세 ⭐
 - [admeme-frontend](https://github.com/jongminkim-KR1/admeme-frontend) — Next.js 프론트엔드
+
+---
+
+## 🛠️ Backend가 해결한 문제 (트러블슈팅 스토리)
+
+### ① 장시간 AI 태스크와 HTTP Timeout
+
+**문제**
+영상 생성은 30초~3분 걸리는데, 기본 HTTP 타임아웃은 30초. 사용자가 "생성" 버튼을 누르면 프론트엔드에 504 Gateway Timeout이 뜨고, Backend는 계속 작업 중인 엉망인 상태가 반복됐습니다.
+
+**원인**
+- AI 파이프라인을 동기 엔드포인트에서 `await ai_client.generate_video()` 로 기다리고 있었음
+- uvicorn keep-alive / nginx proxy_read_timeout 모두 기본값
+- 프론트 axios 기본 timeout도 짧음
+
+**해결**
+1. `generate_ad_character/scenario/video` 3개 엔드포인트를 **FastAPI `BackgroundTasks`** 로 전환
+2. 즉시 `{"status": "generating_*"}` 반환 → 프론트는 HTTP 응답을 1초 이내로 받음
+3. `GET /{ad_id}/status` 경량 폴링 엔드포인트 신설 — status / current_stage / progress만 반환 (payload 최소화)
+4. 프론트는 5분 타임아웃까지 폴링, 초과 시 "다시 시도" UI
+
+**배운 점**
+- `BackgroundTasks`는 요청 프로세스 내에서 실행 → Celery 없이도 충분
+- 하지만 DB 세션은 **request scope 밖이라 닫혀있음** → 백그라운드 함수에서 `SessionLocal()`로 새 세션 생성 필수
+- `asyncio.run()`을 sync 함수에서 호출해 async AI 클라이언트 사용
+
+### ② Race Condition — 중복 생성
+
+**문제**
+사용자가 "생성" 버튼을 빠르게 두 번 누르면 같은 ad_id에 대해 시나리오가 2번 생성되어 **DB UNIQUE 제약 위반**으로 500 에러 발생. 로그 확인해 보니 시나리오 번호 충돌이 초당 여러 건.
+
+**해결**
+```python
+async def _check_not_generating(ad_id: UUID, db: Session):
+    ad = crud.ad_request.get(db, ad_id)
+    if ad.status and ad.status.startswith("generating_"):
+        raise HTTPException(409, "Already generating")
+```
+각 생성 엔드포인트 진입부에 호출 → 이미 생성 중이면 **409 Conflict** 반환.
+
+**한계 인정 (면접 대비)**
+- Check-then-act 사이에 타이밍 윈도우 존재. 엄밀하게는 `SELECT FOR UPDATE` 또는 **Redis INCR + TTL 분산 락**이 정답
+- 단일 인스턴스 환경에선 가드만으로 사실상 100% 방지, 수평 확장 시점에 분산 락 도입 예정으로 README 기록
+
+### ③ 트랜잭션 정합성 — AdRequest + WorkflowExecution 이중 커밋
+
+**문제**
+`update_ad_status()`가 기존에 AdRequest 테이블과 WorkflowExecution 테이블을 **순차적으로 2번 커밋**하고 있었습니다. 첫 번째 커밋 후 두 번째 실패 시 → AdRequest는 업데이트됐지만 WorkflowExecution은 이전 상태 → 프론트가 혼란스러운 상태 표시.
+
+**해결**
+두 업데이트를 **단일 트랜잭션**으로 통합:
+```python
+def update_ad_status(db, ad_id, status, stage):
+    with db.begin():  # 단일 트랜잭션
+        db.query(AdRequest).filter(...).update({"status": status})
+        db.query(WorkflowExecution).filter(...).update({"current_stage": stage})
+        # commit() 자동 호출, 실패 시 자동 rollback
+```
+
+### ④ AI 응답 계약 — Pydantic 스키마 전면 도입
+
+**문제**
+AI 클라이언트(Direct/HTTP/Mock)가 반환하는 JSON이 **dict[str, Any]** 로 처리되고 있어서, 프론트엔드 개발자가 "필드 이름이 뭐예요" 물어볼 때마다 코드를 뒤져야 했습니다. 게다가 Mock과 Direct의 반환 구조가 달라 간헐적 버그 발생.
+
+**해결**
+- `backend/app/schemas/ai_response.py` 신규 작성
+- Pydantic 모델 7개: `CharacterImageResponse`, `VoiceDesignResponse`, `ScenarioResponse`, `TTSResponse`, `SceneImageResponse`, `VideoGenerationResponse`, `VerificationResponse`
+- `AdRequestStatus`, `VideoStatus`, `ScenarioApprovalStatus` 3개 Enum으로 상태값 문자열 리터럴 통일
+- 모든 AI 클라이언트가 같은 Pydantic 모델 반환 → **Mock ↔ Direct ↔ HTTP 완전 동일 계약**
+
+**결과**
+- 프론트엔드 개발자가 TypeScript 타입으로 변환해서 사용 (자동화된 codegen은 아직)
+- `"completed"` 와 `"ok"` 혼용 이슈 (런타임 에러 원인) 완전 제거
+
+### ⑤ 3-Way Adapter — Direct / HTTP / Mock 모드 스위치
+
+**문제**
+개발 초반에 각 개발자마다 "나는 AI 서버 띄우기 싫다", "나는 로컬에서 빠르게 호출하고 싶다", "나는 프로덕션처럼 HTTP로 테스트하고 싶다" 요구가 갈렸습니다.
+
+**해결**
+세 개의 클라이언트가 **완전히 같은 인터페이스**를 구현하고, 환경변수로 스위치:
+```python
+# backend/app/api/v1/endpoints/content_pipeline.py
+ai_client = get_ai_client()  # 환경변수에 따라 자동 선택
+
+# AI_PIPELINE_DIRECT_MODE=true → 같은 프로세스에서 AI 함수 호출 (lazy import)
+# AI_PIPELINE_MOCK_MODE=true   → 고정 응답 반환 (프론트/테스트용)
+# (기본값)                      → HTTP로 별도 AI 서버 호출
+```
+
+**Lazy Import 트릭**
+```python
+class AIPipelineDirectClient:
+    def generate_scenario(self, ...):
+        from content_pipeline.pipeline import run_scenario_step  # 호출 시점 import
+        return run_scenario_step(...)
+```
+→ AI 패키지(mutagen, langchain, torch 등)가 설치되지 않은 환경에서도 Backend 서버 기동 가능.
 
 ---
 
@@ -497,3 +595,41 @@ uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4
 - **Validation**: Pydantic 2.5+
 - **Package Manager**: uv
 - **Python**: 3.11+
+---
+
+## 👤 본인 기여 영역 (김종민)
+
+Backend는 팀원들과 함께 개발했으며, 본인은 **AI 연동 · 비동기 처리 · 상태 관리 · 스키마 설계** 영역을 주로 담당했습니다.
+
+### 1. AI Pipeline 연동 (3-Way Adapter)
+- `app/services/ai_pipeline_direct.py` — Direct 클라이언트 전체 설계/구현 (Lazy Import 적용)
+- `app/services/ai_pipeline_client.py` — HTTP 클라이언트 인터페이스 정비
+- `app/services/ai_pipeline_mock.py` — Mock 클라이언트 구현 + 3-way 동일 계약 유지
+- `AI_PIPELINE_DIRECT_MODE` 환경변수 및 `get_ai_client()` 선택 로직
+
+### 2. 비동기 전환 + 상태 관리
+- 3개 생성 엔드포인트(`generate_ad_character/scenario/video`)를 `BackgroundTasks` 로 전환
+- `_check_not_generating()` 상태 가드로 race condition 방지 (409 반환)
+- `update_ad_status()` 를 단일 트랜잭션으로 통합 (기존 2회 커밋 → 1회)
+- `GET /{ad_id}/status` 경량 폴링 엔드포인트 신설
+- 에러 발생 시 `status=failed` 명시적 rollback 로직
+
+### 3. 스키마 · Enum 표준화
+- `app/schemas/ai_response.py` (신규) — AI 응답 Pydantic 모델 7개
+- `AdRequestStatus` / `VideoStatus` / `ScenarioApprovalStatus` 3개 Enum
+- `"completed"` / `"ok"` 혼용 제거
+
+### 4. AI 재생성 파이프라인 연결
+- `regenerate_video()` — DB 조회 → `run_video_regeneration_step()` 호출, Gemini 검수 포함 최대 3회 재시도
+- `regenerate_character_image()` — 캐릭터 수정 시 AI 검수 포함 재생성
+- `final.py`의 Direct 모드 분기 추가 (기존 Mock/HTTP만 지원)
+- 시나리오 재생성: 휴먼 피드백 형식(`{feedback_type, scene_feedback}`) 연동
+
+### 5. Content Pipeline 엔드포인트 실제 연결
+- `generate_video()` 엔드포인트 전면 재구현 — 캐릭터 조회(image_url, voice_id) → TTS 씬별 생성 → `run_video_step()` → Video 레코드 업데이트
+- `voice_design_prompt` 자동 저장 (캐릭터 생성 응답에서 character_style 분리하여 DB에 저장)
+- `voice_description` 우선순위 로직 (요청값 > 저장값 > 기본값)
+
+### 6. CRUD / 데이터 정합성
+- `crud/video.py` — `get_scenario_by_ad()` 정렬을 `created_at DESC` → `script_id DESC` (PK 기반으로 교체)
+- 영상 레코드 업데이트 로직 일관화 (s3_url, status 동시 갱신)
